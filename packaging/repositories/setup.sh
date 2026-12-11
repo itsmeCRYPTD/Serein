@@ -138,10 +138,12 @@ resolve_appimage_url() {
         return 0
     fi
 
+    # Upstream channel vocabulary is nightly/production (see build.py);
+    # 'stable' is kept as a deprecated synonym for production.
     case "$CHANNEL" in
         nightly) want_pre="true" ;;
-        stable) want_pre="false" ;;
-        *) error "SEREIN_CHANNEL must be 'nightly' or 'stable' for the Void AppImage install; see https://github.com/ViceVerse-cz/Serein/releases" ;;
+        production|stable) want_pre="false" ;;
+        *) error "SEREIN_CHANNEL must be 'nightly' or 'production' ('stable' is a deprecated synonym) for the Void AppImage install; see https://github.com/ViceVerse-cz/Serein/releases" ;;
     esac
 
     if [ -n "${TEMP_DIR:-}" ]; then
@@ -151,10 +153,19 @@ resolve_appimage_url() {
     fi
     if [ -n "$RELEASE_TAG" ]; then
         api_url="https://api.github.com/repos/ViceVerse-cz/Serein/releases/tags/$RELEASE_TAG"
+    elif [ "$want_pre" = "false" ]; then
+        # Page 1 of the releases list is all prerelease nightlies, so a
+        # production release can never be found there; /latest is the
+        # newest non-prerelease, non-draft release (single object).
+        api_url="https://api.github.com/repos/ViceVerse-cz/Serein/releases/latest"
     else
         api_url="https://api.github.com/repos/ViceVerse-cz/Serein/releases?per_page=30"
     fi
-    download "$api_url" "$releases_json" || error "Failed to query the GitHub releases API ($api_url). Pin SEREIN_APPIMAGE_URL or SEREIN_RELEASE_TAG, or install manually from https://github.com/ViceVerse-cz/Serein/releases"
+    if [ "$want_pre" = "false" ] && [ -z "$RELEASE_TAG" ]; then
+        download "$api_url" "$releases_json" || error "No production/stable Serein release published yet (no release at $api_url, or the request failed); use the nightly channel or pin SEREIN_RELEASE_TAG/SEREIN_APPIMAGE_URL. See https://github.com/ViceVerse-cz/Serein/releases"
+    else
+        download "$api_url" "$releases_json" || error "Failed to query the GitHub releases API ($api_url). Pin SEREIN_APPIMAGE_URL or SEREIN_RELEASE_TAG, or install manually from https://github.com/ViceVerse-cz/Serein/releases"
+    fi
 
     resolved=""
     if command -v jq >/dev/null 2>&1; then
@@ -175,16 +186,22 @@ resolve_appimage_url() {
             }'
         resolved=$(awk -v want_pre="$want_pre" -v tag_pin="$RELEASE_TAG" "$awk_prog" "$releases_json")
         if [ -z "$resolved" ]; then
-            resolved=$(tr ',' '\n' < "$releases_json" | awk -v want_pre="$want_pre" -v tag_pin="$RELEASE_TAG" "$awk_prog")
+            # Compact (single-line) JSON glues keys to neighbouring tokens
+            # (e.g. assets:[{"name":…); split before each relevant key so
+            # the per-line parser above sees standalone key lines.
+            resolved=$(sed -e 's/"tag_name"/\n"tag_name"/g' -e 's/"prerelease"/\n"prerelease"/g' -e 's/"name"/\n"name"/g' -e 's/"browser_download_url"/\n"browser_download_url"/g' "$releases_json" | awk -v want_pre="$want_pre" -v tag_pin="$RELEASE_TAG" "$awk_prog")
         fi
     fi
     if [ -z "$resolved" ]; then
-        error "Could not find a Linux x86_64 AppImage asset for channel '$CHANNEL'${RELEASE_TAG:+ (tag $RELEASE_TAG)} in the GitHub releases API. Refusing to guess a download URL; install manually from https://github.com/ViceVerse-cz/Serein/releases or pin SEREIN_APPIMAGE_URL."
+        error "Could not find a Linux x86_64 AppImage asset for channel '$CHANNEL'${RELEASE_TAG:+ (tag $RELEASE_TAG)} in the GitHub releases API (no production/stable release with an AppImage asset may be published yet). Refusing to guess a download URL; use the nightly channel, install manually from https://github.com/ViceVerse-cz/Serein/releases, or pin SEREIN_APPIMAGE_URL/SEREIN_RELEASE_TAG."
     fi
 
     APPIMAGE_URL=$(printf '%s\n' "$resolved" | sed -n '1p')
     APPIMAGE_BASENAME=$(printf '%s\n' "$resolved" | sed -n '2p')
     APPIMAGE_TAG=$(printf '%s\n' "$resolved" | sed -n '3p')
+    # A JSON null field surfaces as the literal string "null" via jq.
+    case "$APPIMAGE_URL" in null) APPIMAGE_URL="" ;; esac
+    case "$APPIMAGE_BASENAME" in null) APPIMAGE_BASENAME="" ;; esac
     if [ -z "$APPIMAGE_URL" ] || [ -z "$APPIMAGE_BASENAME" ]; then
         error "GitHub releases API did not return a usable AppImage URL. Refusing to guess; see https://github.com/ViceVerse-cz/Serein/releases"
     fi
@@ -201,15 +218,57 @@ void_install_appimage() {
     APPIMAGE_URL=$(sed -n '1p' "$resolved_file")
     APPIMAGE_BASENAME=$(sed -n '2p' "$resolved_file")
     APPIMAGE_TAG=$(sed -n '3p' "$resolved_file")
+    case "$APPIMAGE_URL" in null) APPIMAGE_URL="" ;; esac
+    case "$APPIMAGE_BASENAME" in null) APPIMAGE_BASENAME="" ;; esac
+    case "$APPIMAGE_TAG" in null) APPIMAGE_TAG="" ;; esac
     if [ -z "$APPIMAGE_URL" ] || [ -z "$APPIMAGE_BASENAME" ]; then
         error "Could not resolve the Serein AppImage download URL. See https://github.com/ViceVerse-cz/Serein/releases"
+    fi
+
+    # Validate the resolved download centrally — this covers the pin, the
+    # API, and any desync in the 3-line round-trip above — before anything
+    # is written outside TEMP_DIR. The basename becomes a file name under
+    # ~/.local/bin, so it must be a plain *.AppImage name, and the URL must
+    # be a plain https:// URL whose final component is that basename.
+    case "$APPIMAGE_URL" in
+        https://*) ;;
+        *) error "Refusing AppImage URL without an https:// scheme: $APPIMAGE_URL" ;;
+    esac
+    case "$APPIMAGE_URL" in
+        *".."*|*%2e*|*%2E*|*%2f*|*%2F*)
+            error "Refusing AppImage URL containing '..' or encoded traversal: $APPIMAGE_URL"
+            ;;
+    esac
+    if printf '%s' "$APPIMAGE_URL" | grep -q '[^[:print:]]' || printf '%s' "$APPIMAGE_URL" | grep -q '[[:space:]]'; then
+        error "Refusing AppImage URL containing whitespace or control characters."
+    fi
+    case "$APPIMAGE_BASENAME" in
+        ""|"."|".."|*/*)
+            error "Refusing invalid AppImage file name: $APPIMAGE_BASENAME"
+            ;;
+        *.AppImage) ;;
+        *) error "Refusing AppImage file name without a .AppImage suffix: $APPIMAGE_BASENAME" ;;
+    esac
+    if printf '%s' "$APPIMAGE_BASENAME" | grep -q '[^[:print:]]' || printf '%s' "$APPIMAGE_BASENAME" | grep -q '[[:space:]]'; then
+        error "Refusing AppImage file name containing whitespace or control characters: $APPIMAGE_BASENAME"
+    fi
+    url_tail="${APPIMAGE_URL%%\?*}"
+    url_tail="${url_tail##*/}"
+    if [ "$url_tail" != "$APPIMAGE_BASENAME" ]; then
+        error "Refusing inconsistent AppImage resolution (URL ends with '$url_tail' but asset name is '$APPIMAGE_BASENAME')."
+    fi
+    if [ -n "$APPIMAGE_TAG" ]; then
+        log "Resolved Serein release ${BOLD}$APPIMAGE_TAG${NC}: $APPIMAGE_URL"
+    else
+        log "Resolved Serein AppImage: $APPIMAGE_URL"
     fi
 
     log "Installing Void Linux dependencies for Serein..."
     # shellcheck disable=SC2086 # $SUDO is intentionally word-split (empty for root).
     $SUDO xbps-install -Sy \
         gtk4 libwebkitgtk60 libsoup3 \
-        gstreamer1 gst-plugins-base1 gst-libav \
+        gstreamer1 gst-plugins-base1 gst-plugins-good1 gst-libav \
+        gstreamer1-pipewire dbus \
         alsa-lib libpulseaudio vulkan-loader libglvnd \
         libxkbcommon libxkbcommon-x11 wayland \
         libX11 libXcursor libXi libXrandr libxcb \
@@ -226,7 +285,7 @@ void_install_appimage() {
     download "$APPIMAGE_URL" "$appimage_tmp" || { rm -f "$appimage_tmp"; error "Failed to download the Serein AppImage from $APPIMAGE_URL"; }
     download "$sha_url" "$TEMP_DIR/SHA256SUMS.txt" || { rm -f "$appimage_tmp"; error "Failed to download SHA256SUMS.txt from $sha_url; refusing to install an unverified AppImage."; }
 
-    expected_sum=$(awk -v target="$APPIMAGE_BASENAME" '{ name = $2; sub(/^\.\//, "", name); sub(/^\*/, "", name); if (name == target) { print $1; exit } }' "$TEMP_DIR/SHA256SUMS.txt")
+    expected_sum=$(awk -v target="$APPIMAGE_BASENAME" '{ name = $2; sub(/\r$/, "", name); sub(/^\.\//, "", name); sub(/^\*/, "", name); if (name == target) { hash = $1; sub(/\r$/, "", hash); print hash; exit } }' "$TEMP_DIR/SHA256SUMS.txt")
     if [ -z "$expected_sum" ]; then
         rm -f "$appimage_tmp"
         error "SHA256SUMS.txt has no entry for $APPIMAGE_BASENAME; refusing to install an unverified AppImage."
@@ -257,7 +316,7 @@ void_install_appimage() {
     mkdir -p "$bin_dir" || { rm -f "$appimage_tmp"; error "Failed to create $bin_dir."; }
     install -m 755 "$appimage_tmp" "$installed_appimage" || { rm -f "$appimage_tmp"; error "Failed to install the AppImage to $installed_appimage."; }
     rm -f "$appimage_tmp"
-    ln -sf "$installed_appimage" "$bin_dir/serein" || error "Installed $installed_appimage but failed to create the $bin_dir/serein symlink."
+    ln -sfn "$installed_appimage" "$bin_dir/serein" || error "Installed $installed_appimage but failed to create the $bin_dir/serein symlink."
     success "Serein AppImage installed to $installed_appimage"
 
     extract_dir="$TEMP_DIR/appimage-extract"
@@ -286,7 +345,29 @@ void_install_appimage() {
             fi
             if [ -n "$desktop_src" ]; then
                 mkdir -p "$HOME/.local/share/applications" || warn "Could not create $HOME/.local/share/applications."
-                sed -e "s|^Exec=.*|Exec=$installed_appimage|" -e "s|^TryExec=.*|TryExec=$installed_appimage|" "$desktop_src" > "$HOME/.local/share/applications/cz.viceverse.serein.desktop" || warn "Could not install the desktop entry."
+                # Rewrite Exec=/TryExec= without sed replacement semantics
+                # (a $HOME containing &, | or \ would corrupt those), via
+                # awk with the path passed through the environment, into a
+                # temp file that is moved into place only on success.
+                # Only the first Exec=/TryExec= of the main [Desktop Entry]
+                # section is rewritten; [Desktop Action …] entries (none in
+                # the upstream file) are left untouched.
+                exec_path="$installed_appimage"
+                if printf '%s' "$exec_path" | grep -q '[[:space:]"]'; then
+                    # shellcheck disable=SC2016 # the $ is a literal for sed, not a shell expansion.
+                    exec_escaped=$(printf '%s' "$exec_path" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\\$/g' -e 's/`/\\`/g')
+                    exec_path="\"$exec_escaped\""
+                fi
+                desktop_tmp="$TEMP_DIR/cz.viceverse.serein.desktop"
+                if EXEC_PATH="$exec_path" awk '
+                    /^\[Desktop Action / { in_action = 1 }
+                    /^Exec=/ && !in_action && !done_exec { print "Exec=" ENVIRON["EXEC_PATH"]; done_exec = 1; next }
+                    /^TryExec=/ && !in_action && !done_try { print "TryExec=" ENVIRON["EXEC_PATH"]; done_try = 1; next }
+                    { print }' "$desktop_src" > "$desktop_tmp" && mv "$desktop_tmp" "$HOME/.local/share/applications/cz.viceverse.serein.desktop"; then
+                    :
+                else
+                    warn "Could not install the desktop entry."
+                fi
             else
                 warn "No .desktop file found inside the AppImage; skipping desktop entry installation."
             fi
@@ -463,6 +544,7 @@ case "$DISTRO_ID" in
         # void_install_appimage, i.e. after the confirmation prompt below,
         # so declining the prompt downloads nothing.
         log "Void Linux detected: Serein will be installed as an AppImage (no native repository)."
+        warn "Void installs the unsigned upstream AppImage: authenticity rests on HTTPS to GitHub plus the same-release SHA256SUMS.txt (an integrity check only, not a publisher signature like the native GPG path)."
         INSTALL_CMD="void_install_appimage"
         ;;
 
@@ -471,7 +553,11 @@ case "$DISTRO_ID" in
         ;;
 esac
 
-success "Repository configuration complete!"
+if [ "$MODE" = "appimage" ]; then
+    success "Serein AppImage setup complete!"
+else
+    success "Repository configuration complete!"
+fi
 printf '\n'
 
 # Prompt to install if interactive terminal is attached

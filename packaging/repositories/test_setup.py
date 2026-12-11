@@ -1,5 +1,6 @@
 """Exercise piped setup with a real terminal and simulated privileged commands."""
 
+import hashlib
 import os
 from pathlib import Path
 import select
@@ -26,6 +27,11 @@ class SetupTest(unittest.TestCase):
             ("opensuse-leap", "16.0", "suse", "y", fingerprint, 1, False),
             ("manjaro", "26", "", "y", fingerprint, 1, False),
             ("cachyos", "rolling", "arch", "n", fingerprint, 0, False),
+            # Void (glibc) installs the AppImage; no signing key is fetched.
+            ("void", "rolling", "", "y", fingerprint, 0, True),
+            ("void", "rolling", "", "n", fingerprint, 0, False),
+            # VERSION_ID "musl" makes the xbps-uhelper stub report musl.
+            ("void", "musl", "", "y", fingerprint, 1, False),
         ]
         cases = [(*case, "x86_64") for case in cases]
         cases.extend([
@@ -34,6 +40,7 @@ class SetupTest(unittest.TestCase):
             ("ubuntu", "26.04", "debian", "n", fingerprint, 0, False, "x86_64"),
             ("ubuntu", "24.04", "debian", "n", fingerprint, 1, False, "aarch64"),
             ("fedora", "44", "", "n", fingerprint, 1, False, "aarch64"),
+            ("void", "rolling", "", "n", fingerprint, 1, False, "aarch64"),
         ])
         for distro, version, id_like, answer, key, expected_status, installed, architecture in cases:
             with self.subTest(distro=distro, version=version, architecture=architecture, answer=answer, key=key), tempfile.TemporaryDirectory() as directory:
@@ -51,11 +58,22 @@ class SetupTest(unittest.TestCase):
                     .replace("/etc/os-release", str(release))
                     .replace("/etc/pacman.conf", str(pacman_conf))
                 )
+                fixture_sha = hashlib.sha256(b"fixture\n").hexdigest()
+                curl_body = (
+                    'printf "DOWNLOAD %s\\n" "$5"; '
+                    'case "$5" in '
+                    '*SHA256SUMS.txt*) printf "%s  ./serein-v1.0.0-nightly.1-Linux-X64.AppImage\\n" "'
+                    + fixture_sha + '" > "$7" ;; '
+                    '*) printf "fixture\\n" > "$7" ;; '
+                    'esac'
+                )
                 commands = {
                     "id": "echo 0",
                     "uname": f"echo {architecture}",
                     "apt-get": ":",
-                    "curl": 'printf "DOWNLOAD %s\\n" "$5"; printf "fixture\\n" > "$7"',
+                    "curl": curl_body,
+                    "xbps-install": 'echo "SIMULATED INSTALL xbps-install $*"',
+                    "xbps-uhelper": f'echo {"x86_64-musl" if version == "musl" else "x86_64"}',
                     "gpg": f'printf "fpr:::::::::{key}:\\n"',
                     "rpm": 'echo "SIMULATED WRITE rpm $*"',
                     "install": 'echo "SIMULATED WRITE install $*"',
@@ -73,6 +91,14 @@ class SetupTest(unittest.TestCase):
                 pid, terminal = pty.fork()
                 if pid == 0:
                     os.environ["PATH"] = str(root) + ":/usr/bin:/bin"
+                    # The Void path installs under $HOME; keep it in the sandbox.
+                    os.environ["HOME"] = str(root)
+                    os.environ.pop("SEREIN_APPIMAGE_URL", None)
+                    os.environ.pop("SEREIN_RELEASE_TAG", None)
+                    if distro == "void":
+                        os.environ["SEREIN_APPIMAGE_URL"] = (
+                            "https://127.0.0.1/serein-v1.0.0-nightly.1-Linux-X64.AppImage"
+                        )
                     os.execv("/bin/sh", ["sh", "-c", 'cat "$1" | sh', "setup-test", str(setup)])
                 transcript = b""
                 answered = set()
@@ -109,7 +135,15 @@ class SetupTest(unittest.TestCase):
                 self.assertEqual(os.waitstatus_to_exitcode(status), expected_status, output)
                 self.assertEqual("SIMULATED INSTALL" in output, installed, output)
                 self.assertNotIn(r"\033[", output)
-                if expected_status == 0 and distro == "ubuntu":
+                if expected_status == 0 and distro == "void":
+                    self.assertIn("unsigned upstream AppImage", output)
+                    if answer == "y":
+                        self.assertIn("/.local/bin/serein-v1.0.0-nightly.1-Linux-X64.AppImage", output)
+                        self.assertIn("SHA256 checksum verified", output)
+                    else:
+                        self.assertIn("curl -fsSL", output)
+                        self.assertNotIn("DOWNLOAD", output)
+                elif expected_status == 0 and distro == "ubuntu":
                     deb_arch = "amd64" if architecture == "x86_64" else "arm64"
                     self.assertIn(f"/ubuntu-26.04/{deb_arch}/apt/serein.asc", output)
                     source = (root / "source-list").read_text()
